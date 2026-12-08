@@ -13,10 +13,14 @@ static id (*orig_dataTaskWithRequest)(id, SEL, NSURLRequest *, void (^)(NSData *
 static id (*orig_dataTaskWithRequestNoBlock)(id, SEL, NSURLRequest *);
 static id (*orig_uploadTaskWithRequestFromData)(id, SEL, NSURLRequest *, NSData *);
 static id (*orig_sessionWithConfig)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *);
-static id (*orig_wsTaskWithURL)(id, SEL, NSURL *);
-static id (*orig_wsTaskWithRequest)(id, SEL, NSURLRequest *);
-static void (*orig_wsSendMessage)(id, SEL, NSURLSessionWebSocketMessage *, void (^)(NSError *));
-static void (*orig_wsReceiveMessage)(id, SEL, void (^)(NSURLSessionWebSocketMessage *, NSError *));
+
+// Хуки SocketRocket (SRWebSocket) для React Native
+static id (*orig_srInitWithURLRequest)(id, SEL, NSURLRequest *, NSArray *, BOOL);
+static id (*orig_srInitWithURLRequestSimple)(id, SEL, NSURLRequest *);
+static BOOL (*orig_srSendString)(id, SEL, NSString *, NSError **);
+static BOOL (*orig_srSendData)(id, SEL, NSData *, NSError **);
+static void (*orig_srSend)(id, SEL, id);
+static void (*orig_srHandleMessage)(id, SEL, id);
 
 // MARK: - Логирование и перехват краша
 
@@ -340,45 +344,47 @@ static id hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *c
     return orig_sessionWithConfig(self, _cmd, config, delegate, queue);
 }
 
-// MARK: - Хуки NSURLSessionWebSocketTask
+// MARK: - Хуки SocketRocket (SRWebSocket)
 
-static NSString *FormatWSMessage(NSURLSessionWebSocketMessage *message) {
-    if (!message) return @"<nil>";
-    if (message.type == NSURLSessionWebSocketMessageTypeString) {
-        return message.string ?: @"<empty-string>";
+static NSString *FormatSRPayload(id payload) {
+    if (!payload) return @"<nil>";
+    if ([payload isKindOfClass:[NSString class]]) {
+        return (NSString *)payload;
     }
-    return SafeUTF8String(message.data, 4096);
-}
-
-static id hook_wsTaskWithURL(id self, SEL _cmd, NSURL *url) {
-    RebaseLog(@"[WS-CONNECT-URL] %@", url.absoluteString);
-    return orig_wsTaskWithURL(self, _cmd, url);
-}
-
-static id hook_wsTaskWithRequest(id self, SEL _cmd, NSURLRequest *request) {
-    RebaseLog(@"[WS-CONNECT-REQ] %@ | HEADERS: %@", request.URL.absoluteString, request.allHTTPHeaderFields);
-    return orig_wsTaskWithRequest(self, _cmd, request);
-}
-
-static void hook_wsSendMessage(id self, SEL _cmd, NSURLSessionWebSocketMessage *message, void (^completionHandler)(NSError *)) {
-    RebaseLog(@"[WS-SEND] %@", FormatWSMessage(message));
-    orig_wsSendMessage(self, _cmd, message, completionHandler);
-}
-
-static void hook_wsReceiveMessage(id self, SEL _cmd, void (^completionHandler)(NSURLSessionWebSocketMessage *, NSError *)) {
-    if (!completionHandler) {
-        orig_wsReceiveMessage(self, _cmd, completionHandler);
-        return;
+    if ([payload isKindOfClass:[NSData class]]) {
+        return SafeUTF8String((NSData *)payload, 4096);
     }
-    void (^wrapped)(NSURLSessionWebSocketMessage *, NSError *) = ^(NSURLSessionWebSocketMessage *message, NSError *error) {
-        if (error) {
-            RebaseLog(@"[WS-RECV-ERR] %@", error.localizedDescription);
-        } else {
-            RebaseLog(@"[WS-RECV] %@", FormatWSMessage(message));
-        }
-        completionHandler(message, error);
-    };
-    orig_wsReceiveMessage(self, _cmd, wrapped);
+    return [NSString stringWithFormat:@"<class %@>", NSStringFromClass([payload class])];
+}
+
+static id hook_srInitWithURLRequest(id self, SEL _cmd, NSURLRequest *request, NSArray *protocols, BOOL allowsUntrustedSSLCertificates) {
+    RebaseLog(@"[SR-WS-OPEN] %@ | HEADERS: %@", request.URL.absoluteString, request.allHTTPHeaderFields);
+    return orig_srInitWithURLRequest(self, _cmd, request, protocols, allowsUntrustedSSLCertificates);
+}
+
+static id hook_srInitWithURLRequestSimple(id self, SEL _cmd, NSURLRequest *request) {
+    RebaseLog(@"[SR-WS-OPEN-SIMPLE] %@ | HEADERS: %@", request.URL.absoluteString, request.allHTTPHeaderFields);
+    return orig_srInitWithURLRequestSimple(self, _cmd, request);
+}
+
+static BOOL hook_srSendString(id self, SEL _cmd, NSString *string, NSError **error) {
+    RebaseLog(@"[SR-WS-SEND-STR] %@", string);
+    return orig_srSendString(self, _cmd, string, error);
+}
+
+static BOOL hook_srSendData(id self, SEL _cmd, NSData *data, NSError **error) {
+    RebaseLog(@"[SR-WS-SEND-DATA] %@", SafeUTF8String(data, 4096));
+    return orig_srSendData(self, _cmd, data, error);
+}
+
+static void hook_srSend(id self, SEL _cmd, id data) {
+    RebaseLog(@"[SR-WS-SEND] %@", FormatSRPayload(data));
+    orig_srSend(self, _cmd, data);
+}
+
+static void hook_srHandleMessage(id self, SEL _cmd, id message) {
+    RebaseLog(@"[SR-WS-RECV] %@", FormatSRPayload(message));
+    orig_srHandleMessage(self, _cmd, message);
 }
 
 // MARK: - Точка входа
@@ -396,7 +402,7 @@ static void InitClawdAIPass(void) {
     signal(SIGSEGV, HandleCrashSignal);
     signal(SIGBUS, HandleCrashSignal);
 
-    RebaseLog(@"=== ClawdAI_Bypass v4 (NSURLSession-only WS Hook) загружен ===");
+    RebaseLog(@"=== ClawdAI_Bypass v5 (SocketRocket WS Sniffer) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
@@ -424,30 +430,46 @@ static void InitClawdAIPass(void) {
         method_setImplementation(mSessionCfg, (IMP)hook_sessionWithConfig);
     }
 
-    Method mWsURL = class_getInstanceMethod(sessionCls, @selector(webSocketTaskWithURL:));
-    if (mWsURL) {
-        orig_wsTaskWithURL = (void *)method_getImplementation(mWsURL);
-        method_setImplementation(mWsURL, (IMP)hook_wsTaskWithURL);
-    }
+    Class srCls = objc_getClass("SRWebSocket");
+    if (srCls) {
+        RebaseLog(@"[INFO] Класс SRWebSocket найден, ставим хуки...");
 
-    Method mWsReq = class_getInstanceMethod(sessionCls, @selector(webSocketTaskWithRequest:));
-    if (mWsReq) {
-        orig_wsTaskWithRequest = (void *)method_getImplementation(mWsReq);
-        method_setImplementation(mWsReq, (IMP)hook_wsTaskWithRequest);
-    }
-
-    Class wsTaskCls = objc_getClass("NSURLSessionWebSocketTask");
-    if (wsTaskCls) {
-        Method mSend = class_getInstanceMethod(wsTaskCls, @selector(sendMessage:completionHandler:));
-        if (mSend) {
-            orig_wsSendMessage = (void *)method_getImplementation(mSend);
-            method_setImplementation(mSend, (IMP)hook_wsSendMessage);
+        Method mInitFull = class_getInstanceMethod(srCls, @selector(initWithURLRequest:protocols:allowsUntrustedSSLCertificates:));
+        if (mInitFull) {
+            orig_srInitWithURLRequest = (void *)method_getImplementation(mInitFull);
+            method_setImplementation(mInitFull, (IMP)hook_srInitWithURLRequest);
         }
 
-        Method mRecv = class_getInstanceMethod(wsTaskCls, @selector(receiveMessageWithCompletionHandler:));
-        if (mRecv) {
-            orig_wsReceiveMessage = (void *)method_getImplementation(mRecv);
-            method_setImplementation(mRecv, (IMP)hook_wsReceiveMessage);
+        Method mInitSimple = class_getInstanceMethod(srCls, @selector(initWithURLRequest:));
+        if (mInitSimple) {
+            orig_srInitWithURLRequestSimple = (void *)method_getImplementation(mInitSimple);
+            method_setImplementation(mInitSimple, (IMP)hook_srInitWithURLRequestSimple);
         }
+
+        Method mSendStr = class_getInstanceMethod(srCls, @selector(sendString:error:));
+        if (mSendStr) {
+            orig_srSendString = (void *)method_getImplementation(mSendStr);
+            method_setImplementation(mSendStr, (IMP)hook_srSendString);
+        }
+
+        Method mSendData = class_getInstanceMethod(srCls, @selector(sendData:error:));
+        if (mSendData) {
+            orig_srSendData = (void *)method_getImplementation(mSendData);
+            method_setImplementation(mSendData, (IMP)hook_srSendData);
+        }
+
+        Method mSendLegacy = class_getInstanceMethod(srCls, @selector(send:));
+        if (mSendLegacy) {
+            orig_srSend = (void *)method_getImplementation(mSendLegacy);
+            method_setImplementation(mSendLegacy, (IMP)hook_srSend);
+        }
+
+        Method mHandleMsg = class_getInstanceMethod(srCls, @selector(_handleMessage:));
+        if (mHandleMsg) {
+            orig_srHandleMessage = (void *)method_getImplementation(mHandleMsg);
+            method_setImplementation(mHandleMsg, (IMP)hook_srHandleMessage);
+        }
+    } else {
+        RebaseLog(@"[WARN] Класс SRWebSocket не найден в рантайме");
     }
 }
