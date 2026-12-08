@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <StoreKit/StoreKit.h>
 #import <objc/runtime.h>
 #include <execinfo.h>
 #include <signal.h>
@@ -7,6 +8,7 @@ static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBuffers = nil;
 static NSMutableSet<NSString *> *gSwizzledDelegateClasses = nil;
+static NSMutableSet<NSString *> *gSwizzledSKClasses = nil;
 static NSLock *gLock = nil;
 
 static id (*orig_dataTaskWithRequest)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
@@ -14,13 +16,26 @@ static id (*orig_dataTaskWithRequestNoBlock)(id, SEL, NSURLRequest *);
 static id (*orig_uploadTaskWithRequestFromData)(id, SEL, NSURLRequest *, NSData *);
 static id (*orig_sessionWithConfig)(id, SEL, NSURLSessionConfiguration *, id, NSOperationQueue *);
 
-// Хуки SocketRocket (SRWebSocket) для React Native
+// Хуки SocketRocket (SRWebSocket)
 static id (*orig_srInitWithURLRequest)(id, SEL, NSURLRequest *, NSArray *, BOOL);
 static id (*orig_srInitWithURLRequestSimple)(id, SEL, NSURLRequest *);
 static BOOL (*orig_srSendString)(id, SEL, NSString *, NSError **);
 static BOOL (*orig_srSendData)(id, SEL, NSData *, NSError **);
 static void (*orig_srSend)(id, SEL, id);
 static void (*orig_srHandleMessage)(id, SEL, id);
+
+// Хуки StoreKit
+static id (*orig_skProductsInitWithIds)(id, SEL, NSSet<NSString *> *);
+static void (*orig_skProductsStart)(id, SEL);
+static void (*orig_skQueueAddPayment)(id, SEL, SKPayment *);
+static void (*orig_skQueueRestore)(id, SEL);
+static void (*orig_skQueueRestoreWithToken)(id, SEL, NSString *);
+static void (*orig_skQueueFinishTx)(id, SEL, SKPaymentTransaction *);
+static void (*orig_skQueueAddObserver)(id, SEL, id<SKPaymentTransactionObserver>);
+
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSKProductsRespMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSKRequestFailMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSKUpdatedTxMap = nil;
 
 // MARK: - Логирование и перехват краша
 
@@ -224,7 +239,7 @@ static NSData *PatchHTTPResponseIfNeeded(NSData *data, NSURLResponse *response, 
     return outData ?: data;
 }
 
-// MARK: - Хуки NSURLSession (HTTP Block + Delegate)
+// MARK: - Хуки NSURLSession
 
 static NSString *TaskBufferKey(NSURLSession *session, NSURLSessionTask *task) {
     return [NSString stringWithFormat:@"%p_%lu", session, (unsigned long)task.taskIdentifier];
@@ -387,6 +402,135 @@ static void hook_srHandleMessage(id self, SEL _cmd, id message) {
     orig_srHandleMessage(self, _cmd, message);
 }
 
+// MARK: - Хуки StoreKit (IAP Sniffer)
+
+static void hook_skProductsDidReceiveResponse(id self, SEL _cmd, SKProductsRequest *request, SKProductsResponse *response) {
+    NSMutableArray<NSString *> *valid = [NSMutableArray array];
+    for (SKProduct *p in response.products) {
+        [valid addObject:[NSString stringWithFormat:@"%@ (%@ %@)", p.productIdentifier, p.price, p.priceLocale.currencyCode]];
+    }
+    RebaseLog(@"[SK-PRODUCTS-RESP] valid=%@ | invalid=%@", valid, response.invalidProductIdentifiers);
+
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSKProductsRespMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, SKProductsRequest *, SKProductsResponse *))origIMP)(self, _cmd, request, response);
+    }
+}
+
+static void hook_skRequestDidFailWithError(id self, SEL _cmd, SKRequest *request, NSError *error) {
+    RebaseLog(@"[SK-REQUEST-FAIL] req=%@ | domain=%@ code=%ld desc=%@",
+              NSStringFromClass([request class]), error.domain, (long)error.code, error.localizedDescription);
+
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSKRequestFailMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, SKRequest *, NSError *))origIMP)(self, _cmd, request, error);
+    }
+}
+
+static void hook_skUpdatedTransactions(id self, SEL _cmd, SKPaymentQueue *queue, NSArray<SKPaymentTransaction *> *transactions) {
+    for (SKPaymentTransaction *tx in transactions) {
+        RebaseLog(@"[SK-TX-UPDATE] productId=%@ | state=%ld | txId=%@ | err=%@ (domain=%@ code=%ld)",
+                  tx.payment.productIdentifier,
+                  (long)tx.transactionState,
+                  tx.transactionIdentifier,
+                  tx.error.localizedDescription,
+                  tx.error.domain,
+                  (long)tx.error.code);
+    }
+
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSKUpdatedTxMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, SKPaymentQueue *, NSArray<SKPaymentTransaction *> *))origIMP)(self, _cmd, queue, transactions);
+    }
+}
+
+static void SwizzleStoreKitObjectIfNeeded(id obj) {
+    if (!obj) return;
+    Class cls = object_getClass(obj);
+    NSString *clsName = NSStringFromClass(cls);
+
+    [gLock lock];
+    if ([gSwizzledSKClasses containsObject:clsName]) {
+        [gLock unlock];
+        return;
+    }
+    [gSwizzledSKClasses addObject:clsName];
+
+    SEL selResp = @selector(productsRequest:didReceiveResponse:);
+    Method mResp = class_getInstanceMethod(cls, selResp);
+    if (mResp) {
+        gOrigSKProductsRespMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mResp)];
+        method_setImplementation(mResp, (IMP)hook_skProductsDidReceiveResponse);
+    }
+
+    SEL selFail = @selector(request:didFailWithError:);
+    Method mFail = class_getInstanceMethod(cls, selFail);
+    if (mFail) {
+        gOrigSKRequestFailMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mFail)];
+        method_setImplementation(mFail, (IMP)hook_skRequestDidFailWithError);
+    }
+
+    SEL selTx = @selector(paymentQueue:updatedTransactions:);
+    Method mTx = class_getInstanceMethod(cls, selTx);
+    if (mTx) {
+        gOrigSKUpdatedTxMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mTx)];
+        method_setImplementation(mTx, (IMP)hook_skUpdatedTransactions);
+    }
+    [gLock unlock];
+}
+
+static id hook_skProductsInitWithIds(id self, SEL _cmd, NSSet<NSString *> *productIdentifiers) {
+    RebaseLog(@"[SK-PRODUCTS-INIT] productIdentifiers=%@", productIdentifiers);
+    return orig_skProductsInitWithIds(self, _cmd, productIdentifiers);
+}
+
+static void hook_skProductsStart(id self, SEL _cmd) {
+    SKProductsRequest *req = (SKProductsRequest *)self;
+    SwizzleStoreKitObjectIfNeeded(req.delegate);
+    RebaseLog(@"[SK-PRODUCTS-START] delegate=%@", NSStringFromClass([req.delegate class]));
+    orig_skProductsStart(self, _cmd);
+}
+
+static void hook_skQueueAddPayment(id self, SEL _cmd, SKPayment *payment) {
+    RebaseLog(@"[SK-ADD-PAYMENT] productId=%@ | quantity=%ld | appAccountToken=%@ | simulatesAskToBuy=%d",
+              payment.productIdentifier,
+              (long)payment.quantity,
+              payment.applicationUsername,
+              payment.simulatesAskToBuyInSandbox);
+    orig_skQueueAddPayment(self, _cmd, payment);
+}
+
+static void hook_skQueueRestore(id self, SEL _cmd) {
+    RebaseLog(@"[SK-RESTORE-TRANSACTIONS]");
+    orig_skQueueRestore(self, _cmd);
+}
+
+static void hook_skQueueRestoreWithToken(id self, SEL _cmd, NSString *username) {
+    RebaseLog(@"[SK-RESTORE-TRANSACTIONS-USER] username=%@", username);
+    orig_skQueueRestoreWithToken(self, _cmd, username);
+}
+
+static void hook_skQueueFinishTx(id self, SEL _cmd, SKPaymentTransaction *tx) {
+    RebaseLog(@"[SK-FINISH-TX] productId=%@ | txId=%@ | state=%ld",
+              tx.payment.productIdentifier, tx.transactionIdentifier, (long)tx.transactionState);
+    orig_skQueueFinishTx(self, _cmd, tx);
+}
+
+static void hook_skQueueAddObserver(id self, SEL _cmd, id<SKPaymentTransactionObserver> observer) {
+    RebaseLog(@"[SK-ADD-OBSERVER] observer=%@", NSStringFromClass([observer class]));
+    SwizzleStoreKitObjectIfNeeded(observer);
+    orig_skQueueAddObserver(self, _cmd, observer);
+}
+
 // MARK: - Точка входа
 
 __attribute__((constructor))
@@ -396,13 +540,17 @@ static void InitClawdAIPass(void) {
     gOrigDidCompleteMap = [NSMutableDictionary dictionary];
     gTaskBuffers = [NSMutableDictionary dictionary];
     gSwizzledDelegateClasses = [NSMutableSet set];
+    gSwizzledSKClasses = [NSMutableSet set];
+    gOrigSKProductsRespMap = [NSMutableDictionary dictionary];
+    gOrigSKRequestFailMap = [NSMutableDictionary dictionary];
+    gOrigSKUpdatedTxMap = [NSMutableDictionary dictionary];
 
     NSSetUncaughtExceptionHandler(&HandleUncaughtException);
     signal(SIGABRT, HandleCrashSignal);
     signal(SIGSEGV, HandleCrashSignal);
     signal(SIGBUS, HandleCrashSignal);
 
-    RebaseLog(@"=== ClawdAI_Bypass v5 (SocketRocket WS Sniffer) загружен ===");
+    RebaseLog(@"=== ClawdAI_Bypass v6 (HTTP + SocketRocket + StoreKit Sniffer) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
@@ -432,8 +580,6 @@ static void InitClawdAIPass(void) {
 
     Class srCls = objc_getClass("SRWebSocket");
     if (srCls) {
-        RebaseLog(@"[INFO] Класс SRWebSocket найден, ставим хуки...");
-
         Method mInitFull = class_getInstanceMethod(srCls, @selector(initWithURLRequest:protocols:allowsUntrustedSSLCertificates:));
         if (mInitFull) {
             orig_srInitWithURLRequest = (void *)method_getImplementation(mInitFull);
@@ -469,7 +615,54 @@ static void InitClawdAIPass(void) {
             orig_srHandleMessage = (void *)method_getImplementation(mHandleMsg);
             method_setImplementation(mHandleMsg, (IMP)hook_srHandleMessage);
         }
-    } else {
-        RebaseLog(@"[WARN] Класс SRWebSocket не найден в рантайме");
+    }
+
+    // StoreKit хуки
+    Class skProdReqCls = objc_getClass("SKProductsRequest");
+    if (skProdReqCls) {
+        Method mInitIds = class_getInstanceMethod(skProdReqCls, @selector(initWithProductIdentifiers:));
+        if (mInitIds) {
+            orig_skProductsInitWithIds = (void *)method_getImplementation(mInitIds);
+            method_setImplementation(mInitIds, (IMP)hook_skProductsInitWithIds);
+        }
+
+        Method mStart = class_getInstanceMethod(skProdReqCls, @selector(start));
+        if (mStart) {
+            orig_skProductsStart = (void *)method_getImplementation(mStart);
+            method_setImplementation(mStart, (IMP)hook_skProductsStart);
+        }
+    }
+
+    Class skQueueCls = objc_getClass("SKPaymentQueue");
+    if (skQueueCls) {
+        Method mAddPay = class_getInstanceMethod(skQueueCls, @selector(addPayment:));
+        if (mAddPay) {
+            orig_skQueueAddPayment = (void *)method_getImplementation(mAddPay);
+            method_setImplementation(mAddPay, (IMP)hook_skQueueAddPayment);
+        }
+
+        Method mRestore = class_getInstanceMethod(skQueueCls, @selector(restoreCompletedTransactions));
+        if (mRestore) {
+            orig_skQueueRestore = (void *)method_getImplementation(mRestore);
+            method_setImplementation(mRestore, (IMP)hook_skQueueRestore);
+        }
+
+        Method mRestoreUser = class_getInstanceMethod(skQueueCls, @selector(restoreCompletedTransactionsWithApplicationUsername:));
+        if (mRestoreUser) {
+            orig_skQueueRestoreWithToken = (void *)method_getImplementation(mRestoreUser);
+            method_setImplementation(mRestoreUser, (IMP)hook_skQueueRestoreWithToken);
+        }
+
+        Method mFinish = class_getInstanceMethod(skQueueCls, @selector(finishTransaction:));
+        if (mFinish) {
+            orig_skQueueFinishTx = (void *)method_getImplementation(mFinish);
+            method_setImplementation(mFinish, (IMP)hook_skQueueFinishTx);
+        }
+
+        Method mObs = class_getInstanceMethod(skQueueCls, @selector(addTransactionObserver:));
+        if (mObs) {
+            orig_skQueueAddObserver = (void *)method_getImplementation(mObs);
+            method_setImplementation(mObs, (IMP)hook_skQueueAddObserver);
+        }
     }
 }
