@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <StoreKit/StoreKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <execinfo.h>
 #include <signal.h>
 
@@ -528,7 +529,6 @@ static void hook_srSetDelegate(id self, SEL _cmd, id delegate) {
 }
 
 static void hook_srOpen(id self, SEL _cmd) {
-    // На случай если delegate был выставлен через KVC или свойство до open
     SEL delSel = @selector(delegate);
     if ([self respondsToSelector:delSel]) {
         id del = ((id (*)(id, SEL))objc_msgSend)(self, delSel);
