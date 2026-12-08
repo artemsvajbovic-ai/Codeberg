@@ -18,10 +18,6 @@ static id (*orig_wsTaskWithRequest)(id, SEL, NSURLRequest *);
 static void (*orig_wsSendMessage)(id, SEL, NSURLSessionWebSocketMessage *, void (^)(NSError *));
 static void (*orig_wsReceiveMessage)(id, SEL, void (^)(NSURLSessionWebSocketMessage *, NSError *));
 
-// В ObjCTurboModule аргументы могут иметь типы NSString* / double, поэтому принимаем сырые регистры без ARC retain
-static void (*orig_rctWsConnect)(__unsafe_unretained id, SEL, __unsafe_unretained id, __unsafe_unretained id, __unsafe_unretained id, double);
-static void (*orig_rctWsSend)(__unsafe_unretained id, SEL, __unsafe_unretained id, double);
-
 // MARK: - Логирование и перехват краша
 
 static NSString *DocumentsFilePath(NSString *filename) {
@@ -344,7 +340,7 @@ static id hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *c
     return orig_sessionWithConfig(self, _cmd, config, delegate, queue);
 }
 
-// MARK: - Хуки WebSocket
+// MARK: - Хуки NSURLSessionWebSocketTask
 
 static NSString *FormatWSMessage(NSURLSessionWebSocketMessage *message) {
     if (!message) return @"<nil>";
@@ -385,23 +381,6 @@ static void hook_wsReceiveMessage(id self, SEL _cmd, void (^completionHandler)(N
     orig_wsReceiveMessage(self, _cmd, wrapped);
 }
 
-static void hook_rctWsConnect(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id urlArg, __unsafe_unretained id protocols, __unsafe_unretained id options, double socketID) {
-    NSString *urlDesc = @"<unknown>";
-    if ([urlArg isKindOfClass:[NSString class]]) {
-        urlDesc = (NSString *)urlArg;
-    } else if ([urlArg isKindOfClass:[NSURL class]]) {
-        urlDesc = [(NSURL *)urlArg absoluteString] ?: @"<nil-url>";
-    }
-    RebaseLog(@"[RCT-WS-CONNECT id=%.0f] URL=%@ | protocols=%@ | options=%@", socketID, urlDesc, protocols, options);
-    orig_rctWsConnect(self, _cmd, urlArg, protocols, options, socketID);
-}
-
-static void hook_rctWsSend(__unsafe_unretained id self, SEL _cmd, __unsafe_unretained id message, double socketID) {
-    NSString *msgDesc = [message isKindOfClass:[NSString class]] ? (NSString *)message : @"<non-string>";
-    RebaseLog(@"[RCT-WS-SEND id=%.0f] %@", socketID, msgDesc);
-    orig_rctWsSend(self, _cmd, message, socketID);
-}
-
 // MARK: - Точка входа
 
 __attribute__((constructor))
@@ -417,7 +396,7 @@ static void InitClawdAIPass(void) {
     signal(SIGSEGV, HandleCrashSignal);
     signal(SIGBUS, HandleCrashSignal);
 
-    RebaseLog(@"=== ClawdAI_Bypass v3 (Safe TurboModule WS Signature) загружен ===");
+    RebaseLog(@"=== ClawdAI_Bypass v4 (NSURLSession-only WS Hook) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
@@ -469,21 +448,6 @@ static void InitClawdAIPass(void) {
         if (mRecv) {
             orig_wsReceiveMessage = (void *)method_getImplementation(mRecv);
             method_setImplementation(mRecv, (IMP)hook_wsReceiveMessage);
-        }
-    }
-
-    Class rctWsCls = objc_getClass("RCTWebSocketModule");
-    if (rctWsCls) {
-        Method mRctConnect = class_getInstanceMethod(rctWsCls, @selector(connect:protocols:options:socketID:));
-        if (mRctConnect) {
-            orig_rctWsConnect = (void *)method_getImplementation(mRctConnect);
-            method_setImplementation(mRctConnect, (IMP)hook_rctWsConnect);
-        }
-
-        Method mRctSend = class_getInstanceMethod(rctWsCls, @selector(send:forSocketID:));
-        if (mRctSend) {
-            orig_rctWsSend = (void *)method_getImplementation(mRctSend);
-            method_setImplementation(mRctSend, (IMP)hook_rctWsSend);
         }
     }
 }
