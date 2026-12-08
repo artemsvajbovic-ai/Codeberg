@@ -1,9 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <execinfo.h>
+#include <signal.h>
 
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
-static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers = nil;
+static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBuffers = nil;
 static NSMutableSet<NSString *> *gSwizzledDelegateClasses = nil;
 static NSLock *gLock = nil;
 
@@ -16,11 +18,10 @@ static id (*orig_wsTaskWithRequest)(id, SEL, NSURLRequest *);
 static void (*orig_wsSendMessage)(id, SEL, NSURLSessionWebSocketMessage *, void (^)(NSError *));
 static void (*orig_wsReceiveMessage)(id, SEL, void (^)(NSURLSessionWebSocketMessage *, NSError *));
 
-// React Native WebSocket (используется в Expo / RN приложениях вместо NSURLSessionWebSocketTask)
 static void (*orig_rctWsConnect)(id, SEL, NSURL *, NSArray *, NSDictionary *, NSNumber *);
 static void (*orig_rctWsSend)(id, SEL, NSString *, NSNumber *);
 
-// MARK: - Логирование
+// MARK: - Логирование и перехват краша
 
 static NSString *DocumentsFilePath(NSString *filename) {
     NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -54,6 +55,33 @@ static void RebaseLog(NSString *format, ...) {
     [gLock unlock];
 }
 
+static void HandleUncaughtException(NSException *exception) {
+    RebaseLog(@"=== UNCAUGHT OBJC EXCEPTION ===\nName: %@\nReason: %@\nCallStack:\n%@",
+              exception.name, exception.reason, exception.callStackSymbols);
+}
+
+static void HandleCrashSignal(int sig) {
+    void *callstack[64];
+    int frames = backtrace(callstack, 64);
+    char **strs = backtrace_symbols(callstack, frames);
+    NSMutableString *trace = [NSMutableString stringWithFormat:@"=== FATAL SIGNAL %d ===\n", sig];
+    for (int i = 0; i < frames; i++) {
+        [trace appendFormat:@"%s\n", strs[i]];
+    }
+    free(strs);
+
+    NSString *logPath = DocumentsFilePath(@"rebase_aifriend.log");
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:[trace dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 static NSString *SafeUTF8String(NSData *data, NSUInteger maxLen) {
     if (!data || data.length == 0) return @"<empty>";
     NSData *slice = data.length > maxLen ? [data subdataWithRange:NSMakeRange(0, maxLen)] : data;
@@ -67,33 +95,32 @@ static NSString *SafeUTF8String(NSData *data, NSUInteger maxLen) {
     return str;
 }
 
-static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSData *explicitReqBody, NSURLResponse *response, NSData *rawData, NSData *patchedData, NSError *error) {
+static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse *response, NSData *rawData, NSData *patchedData, NSError *error) {
     NSString *urlStr = request.URL.absoluteString ?: response.URL.absoluteString ?: @"<no-url>";
     NSString *method = request.HTTPMethod ?: @"GET";
     NSDictionary *headers = request.allHTTPHeaderFields ?: @{};
-    NSData *bodyData = explicitReqBody ?: request.HTTPBody;
-    NSString *reqBody = SafeUTF8String(bodyData, 4096);
+    NSData *bodyData = request.HTTPBody;
 
     NSInteger status = 0;
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         status = [(NSHTTPURLResponse *)response statusCode];
     }
 
-    NSString *respBody = SafeUTF8String(rawData, 8192);
+    NSString *respBody = SafeUTF8String(rawData, 4096);
     BOOL wasPatched = (patchedData && rawData && ![patchedData isEqualToData:rawData]);
 
     NSMutableString *dump = [NSMutableString string];
     [dump appendFormat:@"\n--- [%@] %@ %@ (HTTP %ld) ---\n", tag, method, urlStr, (long)status];
     [dump appendFormat:@"REQ HEADERS: %@\n", headers];
     if (bodyData.length > 0) {
-        [dump appendFormat:@"REQ BODY: %@\n", reqBody];
+        [dump appendFormat:@"REQ BODY: %@\n", SafeUTF8String(bodyData, 4096)];
     }
     if (error) {
         [dump appendFormat:@"ERROR: %@\n", error.localizedDescription];
     }
     [dump appendFormat:@"RESP BODY (RAW): %@\n", respBody];
     if (wasPatched) {
-        [dump appendFormat:@"RESP BODY (PATCHED): %@\n", SafeUTF8String(patchedData, 8192)];
+        [dump appendFormat:@"RESP BODY (PATCHED): %@\n", SafeUTF8String(patchedData, 4096)];
     }
     [dump appendString:@"----------------------------------------"];
 
@@ -112,6 +139,7 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
         @"app-measurement.com",
         @"firebaselogging",
         @"sentry.io",
+        @"/api/legal-documents",
         @".png",
         @".jpg",
         @".jpeg",
@@ -133,63 +161,14 @@ static BOOL ShouldPatchURL(NSString *urlStr) {
     NSString *lower = [urlStr lowercaseString];
     if (![lower containsString:@"ai-friend.io"]) return NO;
 
-    return ([lower containsString:@"check-auth"] ||
+    return ([lower containsString:@"/api/check-auth"] ||
             [lower containsString:@"subscriptions/status"] ||
             [lower containsString:@"subscriptions/entitlements"] ||
-            [lower containsString:@"/api/profile"] ||
-            [lower containsString:@"/voice"] ||
-            [lower containsString:@"/api/streak"] ||
-            [lower containsString:@"/api/awareness/state"]);
+            [lower hasSuffix:@"/api/profile"] ||
+            [lower containsString:@"/api/profile?"]);
 }
 
-// MARK: - Рекурсивный патч JSON для AI Friend
-
-static void PatchDictionaryRecursively(NSMutableDictionary *dict, NSString *urlLower) {
-    NSArray<NSString *> *keys = [dict allKeys];
-    for (NSString *key in keys) {
-        id val = dict[key];
-        if ([val isKindOfClass:[NSMutableDictionary class]]) {
-            PatchDictionaryRecursively((NSMutableDictionary *)val, urlLower);
-        } else if ([val isKindOfClass:[NSMutableArray class]]) {
-            for (id item in (NSMutableArray *)val) {
-                if ([item isKindOfClass:[NSMutableDictionary class]]) {
-                    PatchDictionaryRecursively((NSMutableDictionary *)item, urlLower);
-                }
-            }
-        }
-    }
-
-    if ([urlLower containsString:@"check-auth"]) {
-        if (dict[@"role"] != nil) dict[@"role"] = @"admin";
-        dict[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
-    }
-
-    NSArray<NSString *> *boolKeys = @[
-        @"active",
-        @"is_active",
-        @"has_active_subscription",
-        @"hasActiveSubscription",
-        @"is_pro",
-        @"subscription_active",
-        @"voice_enabled",
-        @"can_use_voice"
-    ];
-    for (NSString *bKey in boolKeys) {
-        if (dict[bKey] != nil) {
-            dict[bKey] = @YES;
-        }
-    }
-
-    if (dict[@"status"] != nil && [dict[@"status"] isKindOfClass:[NSString class]]) {
-        dict[@"status"] = @"active";
-    }
-    if (dict[@"ends_at"] != nil) dict[@"ends_at"] = @"2099-12-31T23:59:59.000000";
-    if (dict[@"expires_at"] != nil) dict[@"expires_at"] = @"2099-12-31T23:59:59.000000";
-    if (dict[@"days_left"] != nil) dict[@"days_left"] = @9999;
-    if (dict[@"chars_remaining"] != nil) dict[@"chars_remaining"] = @999999;
-    if (dict[@"char_limit"] != nil) dict[@"char_limit"] = @999999;
-    if (dict[@"extra_tokens"] != nil) dict[@"extra_tokens"] = @999999;
-}
+// MARK: - Точечный патч JSON для AI Friend
 
 static NSData *PatchHTTPResponseIfNeeded(NSData *data, NSURLResponse *response, NSURLRequest *request) {
     NSString *urlStr = request.URL.absoluteString ?: response.URL.absoluteString;
@@ -198,26 +177,57 @@ static NSData *PatchHTTPResponseIfNeeded(NSData *data, NSURLResponse *response, 
 
     NSError *jsonErr = nil;
     id jsonObj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&jsonErr];
-    if (jsonErr || !jsonObj) return data;
+    if (jsonErr || ![jsonObj isKindOfClass:[NSMutableDictionary class]]) return data;
 
+    NSMutableDictionary *dict = (NSMutableDictionary *)jsonObj;
     NSString *lower = [urlStr lowercaseString];
-    if ([jsonObj isKindOfClass:[NSMutableDictionary class]]) {
-        PatchDictionaryRecursively((NSMutableDictionary *)jsonObj, lower);
-    } else if ([jsonObj isKindOfClass:[NSMutableArray class]]) {
-        for (id item in (NSMutableArray *)jsonObj) {
-            if ([item isKindOfClass:[NSMutableDictionary class]]) {
-                PatchDictionaryRecursively((NSMutableDictionary *)item, lower);
-            }
-        }
-    } else {
-        return data;
+
+    if ([lower containsString:@"/api/check-auth"]) {
+        dict[@"role"] = @"admin";
+        dict[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
     }
 
-    NSData *outData = [NSJSONSerialization dataWithJSONObject:jsonObj options:0 error:nil];
+    if ([lower containsString:@"/api/profile"]) {
+        dict[@"role"] = @"admin";
+        dict[@"is_active"] = @YES;
+        dict[@"chars_remaining"] = @999999;
+        dict[@"char_limit"] = @999999;
+        dict[@"extra_tokens"] = @999999;
+
+        if ([dict[@"subscription"] isKindOfClass:[NSMutableDictionary class]]) {
+            NSMutableDictionary *sub = dict[@"subscription"];
+            sub[@"active"] = @YES;
+            sub[@"status"] = @"active";
+            sub[@"provider"] = @"app_store";
+            sub[@"started_at"] = @"2024-01-01T00:00:00.000000";
+            sub[@"ends_at"] = @"2099-12-31T23:59:59.000000";
+            sub[@"days_left"] = @9999;
+        }
+        if ([dict[@"token_usage"] isKindOfClass:[NSMutableDictionary class]]) {
+            dict[@"token_usage"][@"limit_tokens"] = @999999;
+        }
+    }
+
+    if ([lower containsString:@"subscriptions/"]) {
+        dict[@"active"] = @YES;
+        dict[@"is_active"] = @YES;
+        dict[@"has_active_subscription"] = @YES;
+        dict[@"hasActiveSubscription"] = @YES;
+        dict[@"status"] = @"active";
+        dict[@"ends_at"] = @"2099-12-31T23:59:59.000000";
+        dict[@"expires_at"] = @"2099-12-31T23:59:59.000000";
+        dict[@"days_left"] = @9999;
+    }
+
+    NSData *outData = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
     return outData ?: data;
 }
 
 // MARK: - Хуки NSURLSession (HTTP Block + Delegate)
+
+static NSString *TaskBufferKey(NSURLSession *session, NSURLSessionTask *task) {
+    return [NSString stringWithFormat:@"%p_%lu", session, (unsigned long)task.taskIdentifier];
+}
 
 static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
     NSString *urlStr = request.URL.absoluteString;
@@ -227,7 +237,7 @@ static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, voi
 
     void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
         NSData *patched = PatchHTTPResponseIfNeeded(data, response, request);
-        LogHTTPExchange(@"HTTP-BLOCK", request, nil, response, data, patched, error);
+        LogHTTPExchange(@"HTTP-BLOCK", request, response, data, patched, error);
         completionHandler(patched, response, error);
     };
 
@@ -248,13 +258,13 @@ static id hook_uploadTaskWithRequestFromData(id self, SEL _cmd, NSURLRequest *re
 
 static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
     NSString *clsName = NSStringFromClass([self class]);
-    NSNumber *taskKey = @(dataTask.taskIdentifier);
+    NSString *key = TaskBufferKey(session, dataTask);
 
     [gLock lock];
-    NSMutableData *buf = gTaskBuffers[taskKey];
+    NSMutableData *buf = gTaskBuffers[key];
     if (!buf) {
         buf = [NSMutableData data];
-        gTaskBuffers[taskKey] = buf;
+        gTaskBuffers[key] = buf;
     }
     [buf appendData:data];
     IMP origIMP = [gOrigDidReceiveMap[clsName] pointerValue];
@@ -270,11 +280,11 @@ static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLS
 
 static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
     NSString *clsName = NSStringFromClass([self class]);
-    NSNumber *taskKey = @(task.taskIdentifier);
+    NSString *key = TaskBufferKey(session, task);
 
     [gLock lock];
-    NSData *rawData = [gTaskBuffers[taskKey] copy];
-    [gTaskBuffers removeObjectForKey:taskKey];
+    NSData *rawData = [gTaskBuffers[key] copy];
+    [gTaskBuffers removeObjectForKey:key];
     IMP origReceiveIMP = [gOrigDidReceiveMap[clsName] pointerValue];
     IMP origCompleteIMP = [gOrigDidCompleteMap[clsName] pointerValue];
     [gLock unlock];
@@ -284,7 +294,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
 
     if (!ShouldSkipURL(urlStr)) {
         NSData *patched = PatchHTTPResponseIfNeeded(rawData, task.response, req);
-        LogHTTPExchange(@"HTTP-DELEGATE", req, nil, task.response, rawData, patched, error);
+        LogHTTPExchange(@"HTTP-DELEGATE", req, task.response, rawData, patched, error);
 
         if (ShouldPatchURL(urlStr) && origReceiveIMP && patched.length > 0) {
             ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origReceiveIMP)(
@@ -333,7 +343,7 @@ static id hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *c
     return orig_sessionWithConfig(self, _cmd, config, delegate, queue);
 }
 
-// MARK: - Хуки WebSocket (NSURLSessionWebSocketTask + RCTWebSocketModule)
+// MARK: - Хуки WebSocket
 
 static NSString *FormatWSMessage(NSURLSessionWebSocketMessage *message) {
     if (!message) return @"<nil>";
@@ -394,7 +404,12 @@ static void InitClawdAIPass(void) {
     gTaskBuffers = [NSMutableDictionary dictionary];
     gSwizzledDelegateClasses = [NSMutableSet set];
 
-    RebaseLog(@"=== ClawdAI_Bypass (AI-Friend HTTP/WS Hook) загружен ===");
+    NSSetUncaughtExceptionHandler(&HandleUncaughtException);
+    signal(SIGABRT, HandleCrashSignal);
+    signal(SIGSEGV, HandleCrashSignal);
+    signal(SIGBUS, HandleCrashSignal);
+
+    RebaseLog(@"=== ClawdAI_Bypass v2 (Crash Trap + Clean Profile Patch) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
