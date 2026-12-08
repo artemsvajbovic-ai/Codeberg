@@ -39,6 +39,7 @@ static void AppendTrafficLog(NSString *block) {
                     [fh seekToEndOfFile];
                     [fh writeData:data];
                 } @catch (NSException *e) {
+                    (void)e;
                 } @finally {
                     [fh closeFile];
                 }
@@ -53,7 +54,6 @@ static NSString *FormatBodyData(NSData *data) {
     if (utf8) {
         return utf8;
     }
-    // Если бинарник (Protobuf / gzip / raw) — пишем размер и первые 256 байт в hex
     NSUInteger previewLen = MIN(data.length, (NSUInteger)256);
     const uint8_t *bytes = (const uint8_t *)data.bytes;
     NSMutableString *hex = [NSMutableString stringWithCapacity:previewLen * 2];
@@ -149,6 +149,8 @@ static void HookDelegateClass(Class delegateClass) {
     // 3.1. Bypass SSL Pinning: URLSession:didReceiveChallenge:completionHandler:
     SEL sessionChallengeSel = @selector(URLSession:didReceiveChallenge:completionHandler:);
     IMP sessionChallengeIMP = imp_implementationWithBlock(^(id self, NSURLSession *session, NSURLAuthenticationChallenge *challenge, void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+        (void)self;
+        (void)session;
         if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
             challenge.protectionSpace.serverTrust != NULL) {
             NSURLCredential *cred = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
@@ -162,6 +164,9 @@ static void HookDelegateClass(Class delegateClass) {
     // 3.2. Bypass SSL Pinning (task-level): URLSession:task:didReceiveChallenge:completionHandler:
     SEL taskChallengeSel = @selector(URLSession:task:didReceiveChallenge:completionHandler:);
     IMP taskChallengeIMP = imp_implementationWithBlock(^(id self, NSURLSession *session, NSURLSessionTask *task, NSURLAuthenticationChallenge *challenge, void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+        (void)self;
+        (void)session;
+        (void)task;
         if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
             challenge.protectionSpace.serverTrust != NULL) {
             NSURLCredential *cred = [NSURLCredential credentialForTrust:challenge.protectionSpace.serverTrust];
@@ -324,6 +329,7 @@ static void RebaseSnifferInit(void) {
                       @selector(rebase_downloadTaskWithRequest:completionHandler:),
                       NO);
 
-        AppendTrafficLog(@"protocol.dylib initialized. Bundle: " [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown");
+        NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"unknown";
+        AppendTrafficLog([NSString stringWithFormat:@"ClawdAI_Bypass.dylib initialized. Bundle: %@", bundleId]);
     }
 }
