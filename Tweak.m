@@ -9,6 +9,7 @@ static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
 static NSMutableDictionary<NSString *, NSMutableData *> *gTaskBuffers = nil;
 static NSMutableSet<NSString *> *gSwizzledDelegateClasses = nil;
 static NSMutableSet<NSString *> *gSwizzledSKClasses = nil;
+static NSMutableSet<NSString *> *gSwizzledSRDelegateClasses = nil;
 static NSLock *gLock = nil;
 
 static id (*orig_dataTaskWithRequest)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
@@ -19,10 +20,23 @@ static id (*orig_sessionWithConfig)(id, SEL, NSURLSessionConfiguration *, id, NS
 // Хуки SocketRocket (SRWebSocket)
 static id (*orig_srInitWithURLRequest)(id, SEL, NSURLRequest *, NSArray *, BOOL);
 static id (*orig_srInitWithURLRequestSimple)(id, SEL, NSURLRequest *);
+static void (*orig_srSetDelegate)(id, SEL, id);
+static void (*orig_srOpen)(id, SEL);
 static BOOL (*orig_srSendString)(id, SEL, NSString *, NSError **);
 static BOOL (*orig_srSendData)(id, SEL, NSData *, NSError **);
 static void (*orig_srSend)(id, SEL, id);
 static void (*orig_srHandleMessage)(id, SEL, id);
+static void (*orig_srCloseWithCode)(id, SEL, NSInteger, NSString *);
+
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSRDidOpenMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSRDidFailMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSRDidCloseMap = nil;
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSRDidRecvMap = nil;
+
+// Хуки NSURLSessionWebSocketTask (системный WebSocket iOS 13+)
+static void (*orig_nswsSendMessage)(id, SEL, NSURLSessionWebSocketMessage *, void (^)(NSError *));
+static void (*orig_nswsRecvMessage)(id, SEL, void (^)(NSURLSessionWebSocketMessage *, NSError *));
+static void (*orig_nswsCancel)(id, SEL, NSURLSessionWebSocketCloseCode, NSData *);
 
 // Хуки StoreKit
 static id (*orig_skProductsInitWithIds)(id, SEL, NSSet<NSString *> *);
@@ -359,7 +373,47 @@ static id hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *c
     return orig_sessionWithConfig(self, _cmd, config, delegate, queue);
 }
 
-// MARK: - Хуки SocketRocket (SRWebSocket)
+// MARK: - Хуки NSURLSessionWebSocketTask (iOS 13+ / React Native)
+
+static NSString *FormatNSURLWSMessage(NSURLSessionWebSocketMessage *msg) {
+    if (!msg) return @"<nil>";
+    if (msg.type == NSURLSessionWebSocketMessageTypeString) {
+        return [NSString stringWithFormat:@"[TEXT] %@", msg.string];
+    } else {
+        return [NSString stringWithFormat:@"[BIN %luB] %@", (unsigned long)msg.data.length, SafeUTF8String(msg.data, 2048)];
+    }
+}
+
+static void hook_nswsSendMessage(id self, SEL _cmd, NSURLSessionWebSocketMessage *message, void (^completionHandler)(NSError *error)) {
+    RebaseLog(@"[NS-WS-SEND] %@", FormatNSURLWSMessage(message));
+    void (^wrapped)(NSError *) = ^(NSError *error) {
+        if (error) {
+            RebaseLog(@"[NS-WS-SEND-ERR] %@", error.localizedDescription);
+        }
+        if (completionHandler) completionHandler(error);
+    };
+    orig_nswsSendMessage(self, _cmd, message, wrapped);
+}
+
+static void hook_nswsRecvMessage(id self, SEL _cmd, void (^completionHandler)(NSURLSessionWebSocketMessage *message, NSError *error)) {
+    void (^wrapped)(NSURLSessionWebSocketMessage *, NSError *) = ^(NSURLSessionWebSocketMessage *message, NSError *error) {
+        if (message) {
+            RebaseLog(@"[NS-WS-RECV] %@", FormatNSURLWSMessage(message));
+        }
+        if (error) {
+            RebaseLog(@"[NS-WS-RECV-ERR] code=%ld %@", (long)error.code, error.localizedDescription);
+        }
+        if (completionHandler) completionHandler(message, error);
+    };
+    orig_nswsRecvMessage(self, _cmd, wrapped);
+}
+
+static void hook_nswsCancel(id self, SEL _cmd, NSURLSessionWebSocketCloseCode closeCode, NSData *reason) {
+    RebaseLog(@"[NS-WS-CLOSE] code=%ld reason=%@", (long)closeCode, SafeUTF8String(reason, 1024));
+    orig_nswsCancel(self, _cmd, closeCode, reason);
+}
+
+// MARK: - Хуки SocketRocket (SRWebSocket + Delegate)
 
 static NSString *FormatSRPayload(id payload) {
     if (!payload) return @"<nil>";
@@ -372,6 +426,92 @@ static NSString *FormatSRPayload(id payload) {
     return [NSString stringWithFormat:@"<class %@>", NSStringFromClass([payload class])];
 }
 
+static void hook_srDidOpen(id self, SEL _cmd, id ws) {
+    RebaseLog(@"[SR-WS-CONNECTED] ws=%p", ws);
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSRDidOpenMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, id))origIMP)(self, _cmd, ws);
+    }
+}
+
+static void hook_srDidFailWithError(id self, SEL _cmd, id ws, NSError *error) {
+    RebaseLog(@"[SR-WS-FAIL] domain=%@ code=%ld desc=%@", error.domain, (long)error.code, error.localizedDescription);
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSRDidFailMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, id, NSError *))origIMP)(self, _cmd, ws, error);
+    }
+}
+
+static void hook_srDidCloseWithCode(id self, SEL _cmd, id ws, NSInteger code, NSString *reason, BOOL wasClean) {
+    RebaseLog(@"[SR-WS-CLOSE] code=%ld reason=%@ clean=%d", (long)code, reason ?: @"<nil>", wasClean);
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSRDidCloseMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, id, NSInteger, NSString *, BOOL))origIMP)(self, _cmd, ws, code, reason, wasClean);
+    }
+}
+
+static void hook_srDidReceiveMessage(id self, SEL _cmd, id ws, id message) {
+    RebaseLog(@"[SR-WS-RECV-DEL] %@", FormatSRPayload(message));
+    NSString *clsName = NSStringFromClass([self class]);
+    [gLock lock];
+    IMP origIMP = [gOrigSRDidRecvMap[clsName] pointerValue];
+    [gLock unlock];
+    if (origIMP) {
+        ((void (*)(id, SEL, id, id))origIMP)(self, _cmd, ws, message);
+    }
+}
+
+static void SwizzleSRDelegateIfNeeded(id delegate) {
+    if (!delegate) return;
+    Class cls = object_getClass(delegate);
+    NSString *clsName = NSStringFromClass(cls);
+
+    [gLock lock];
+    if ([gSwizzledSRDelegateClasses containsObject:clsName]) {
+        [gLock unlock];
+        return;
+    }
+    [gSwizzledSRDelegateClasses addObject:clsName];
+
+    SEL selOpen = NSSelectorFromString(@"webSocketDidOpen:");
+    Method mOpen = class_getInstanceMethod(cls, selOpen);
+    if (mOpen) {
+        gOrigSRDidOpenMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mOpen)];
+        method_setImplementation(mOpen, (IMP)hook_srDidOpen);
+    }
+
+    SEL selFail = NSSelectorFromString(@"webSocket:didFailWithError:");
+    Method mFail = class_getInstanceMethod(cls, selFail);
+    if (mFail) {
+        gOrigSRDidFailMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mFail)];
+        method_setImplementation(mFail, (IMP)hook_srDidFailWithError);
+    }
+
+    SEL selClose = NSSelectorFromString(@"webSocket:didCloseWithCode:reason:wasClean:");
+    Method mClose = class_getInstanceMethod(cls, selClose);
+    if (mClose) {
+        gOrigSRDidCloseMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mClose)];
+        method_setImplementation(mClose, (IMP)hook_srDidCloseWithCode);
+    }
+
+    SEL selRecv = NSSelectorFromString(@"webSocket:didReceiveMessage:");
+    Method mRecv = class_getInstanceMethod(cls, selRecv);
+    if (mRecv) {
+        gOrigSRDidRecvMap[clsName] = [NSValue valueWithPointer:method_getImplementation(mRecv)];
+        method_setImplementation(mRecv, (IMP)hook_srDidReceiveMessage);
+    }
+    [gLock unlock];
+}
+
 static id hook_srInitWithURLRequest(id self, SEL _cmd, NSURLRequest *request, NSArray *protocols, BOOL allowsUntrustedSSLCertificates) {
     RebaseLog(@"[SR-WS-OPEN] %@ | HEADERS: %@", request.URL.absoluteString, request.allHTTPHeaderFields);
     return orig_srInitWithURLRequest(self, _cmd, request, protocols, allowsUntrustedSSLCertificates);
@@ -380,6 +520,21 @@ static id hook_srInitWithURLRequest(id self, SEL _cmd, NSURLRequest *request, NS
 static id hook_srInitWithURLRequestSimple(id self, SEL _cmd, NSURLRequest *request) {
     RebaseLog(@"[SR-WS-OPEN-SIMPLE] %@ | HEADERS: %@", request.URL.absoluteString, request.allHTTPHeaderFields);
     return orig_srInitWithURLRequestSimple(self, _cmd, request);
+}
+
+static void hook_srSetDelegate(id self, SEL _cmd, id delegate) {
+    SwizzleSRDelegateIfNeeded(delegate);
+    orig_srSetDelegate(self, _cmd, delegate);
+}
+
+static void hook_srOpen(id self, SEL _cmd) {
+    // На случай если delegate был выставлен через KVC или свойство до open
+    SEL delSel = @selector(delegate);
+    if ([self respondsToSelector:delSel]) {
+        id del = ((id (*)(id, SEL))objc_msgSend)(self, delSel);
+        SwizzleSRDelegateIfNeeded(del);
+    }
+    orig_srOpen(self, _cmd);
 }
 
 static BOOL hook_srSendString(id self, SEL _cmd, NSString *string, NSError **error) {
@@ -400,6 +555,11 @@ static void hook_srSend(id self, SEL _cmd, id data) {
 static void hook_srHandleMessage(id self, SEL _cmd, id message) {
     RebaseLog(@"[SR-WS-RECV] %@", FormatSRPayload(message));
     orig_srHandleMessage(self, _cmd, message);
+}
+
+static void hook_srCloseWithCode(id self, SEL _cmd, NSInteger code, NSString *reason) {
+    RebaseLog(@"[SR-WS-CLIENT-CLOSE] code=%ld reason=%@", (long)code, reason ?: @"<nil>");
+    orig_srCloseWithCode(self, _cmd, code, reason);
 }
 
 // MARK: - Хуки StoreKit (IAP Sniffer)
@@ -541,6 +701,11 @@ static void InitClawdAIPass(void) {
     gTaskBuffers = [NSMutableDictionary dictionary];
     gSwizzledDelegateClasses = [NSMutableSet set];
     gSwizzledSKClasses = [NSMutableSet set];
+    gSwizzledSRDelegateClasses = [NSMutableSet set];
+    gOrigSRDidOpenMap = [NSMutableDictionary dictionary];
+    gOrigSRDidFailMap = [NSMutableDictionary dictionary];
+    gOrigSRDidCloseMap = [NSMutableDictionary dictionary];
+    gOrigSRDidRecvMap = [NSMutableDictionary dictionary];
     gOrigSKProductsRespMap = [NSMutableDictionary dictionary];
     gOrigSKRequestFailMap = [NSMutableDictionary dictionary];
     gOrigSKUpdatedTxMap = [NSMutableDictionary dictionary];
@@ -550,7 +715,7 @@ static void InitClawdAIPass(void) {
     signal(SIGSEGV, HandleCrashSignal);
     signal(SIGBUS, HandleCrashSignal);
 
-    RebaseLog(@"=== ClawdAI_Bypass v6 (HTTP + SocketRocket + StoreKit Sniffer) загружен ===");
+    RebaseLog(@"=== ClawdAI_Bypass v7 (HTTP + WS Full + StoreKit Sniffer) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
@@ -578,6 +743,30 @@ static void InitClawdAIPass(void) {
         method_setImplementation(mSessionCfg, (IMP)hook_sessionWithConfig);
     }
 
+    // Системный NSURLSessionWebSocketTask
+    Class nsWsCls = objc_getClass("__NSURLSessionWebSocketTask");
+    if (!nsWsCls) nsWsCls = objc_getClass("NSURLSessionWebSocketTask");
+    if (nsWsCls) {
+        Method mNsSend = class_getInstanceMethod(nsWsCls, @selector(sendMessage:completionHandler:));
+        if (mNsSend) {
+            orig_nswsSendMessage = (void *)method_getImplementation(mNsSend);
+            method_setImplementation(mNsSend, (IMP)hook_nswsSendMessage);
+        }
+
+        Method mNsRecv = class_getInstanceMethod(nsWsCls, @selector(receiveMessageWithCompletionHandler:));
+        if (mNsRecv) {
+            orig_nswsRecvMessage = (void *)method_getImplementation(mNsRecv);
+            method_setImplementation(mNsRecv, (IMP)hook_nswsRecvMessage);
+        }
+
+        Method mNsCancel = class_getInstanceMethod(nsWsCls, @selector(cancelWithCloseCode:reason:));
+        if (mNsCancel) {
+            orig_nswsCancel = (void *)method_getImplementation(mNsCancel);
+            method_setImplementation(mNsCancel, (IMP)hook_nswsCancel);
+        }
+    }
+
+    // SocketRocket
     Class srCls = objc_getClass("SRWebSocket");
     if (srCls) {
         Method mInitFull = class_getInstanceMethod(srCls, @selector(initWithURLRequest:protocols:allowsUntrustedSSLCertificates:));
@@ -590,6 +779,18 @@ static void InitClawdAIPass(void) {
         if (mInitSimple) {
             orig_srInitWithURLRequestSimple = (void *)method_getImplementation(mInitSimple);
             method_setImplementation(mInitSimple, (IMP)hook_srInitWithURLRequestSimple);
+        }
+
+        Method mSetDel = class_getInstanceMethod(srCls, @selector(setDelegate:));
+        if (mSetDel) {
+            orig_srSetDelegate = (void *)method_getImplementation(mSetDel);
+            method_setImplementation(mSetDel, (IMP)hook_srSetDelegate);
+        }
+
+        Method mOpen = class_getInstanceMethod(srCls, @selector(open));
+        if (mOpen) {
+            orig_srOpen = (void *)method_getImplementation(mOpen);
+            method_setImplementation(mOpen, (IMP)hook_srOpen);
         }
 
         Method mSendStr = class_getInstanceMethod(srCls, @selector(sendString:error:));
@@ -614,6 +815,12 @@ static void InitClawdAIPass(void) {
         if (mHandleMsg) {
             orig_srHandleMessage = (void *)method_getImplementation(mHandleMsg);
             method_setImplementation(mHandleMsg, (IMP)hook_srHandleMessage);
+        }
+
+        Method mCloseCode = class_getInstanceMethod(srCls, @selector(closeWithCode:reason:));
+        if (mCloseCode) {
+            orig_srCloseWithCode = (void *)method_getImplementation(mCloseCode);
+            method_setImplementation(mCloseCode, (IMP)hook_srCloseWithCode);
         }
     }
 
