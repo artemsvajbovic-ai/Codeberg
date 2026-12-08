@@ -73,7 +73,7 @@ static void RebaseLog(NSString *format, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
 
-    NSLog(@"[AIFriendPass] %@", msg);
+    NSLog(@"[AIFriendSniffer] %@", msg);
 
     [gLock lock];
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
@@ -126,7 +126,7 @@ static NSString *SafeUTF8String(NSData *data, NSUInteger maxLen) {
     return str;
 }
 
-static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse *response, NSData *rawData, NSData *patchedData, NSError *error) {
+static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse *response, NSData *rawData, NSError *error) {
     NSString *urlStr = request.URL.absoluteString ?: response.URL.absoluteString ?: @"<no-url>";
     NSString *method = request.HTTPMethod ?: @"GET";
     NSDictionary *headers = request.allHTTPHeaderFields ?: @{};
@@ -137,9 +137,6 @@ static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse 
         status = [(NSHTTPURLResponse *)response statusCode];
     }
 
-    NSString *respBody = SafeUTF8String(rawData, 4096);
-    BOOL wasPatched = (patchedData && rawData && ![patchedData isEqualToData:rawData]);
-
     NSMutableString *dump = [NSMutableString string];
     [dump appendFormat:@"\n--- [%@] %@ %@ (HTTP %ld) ---\n", tag, method, urlStr, (long)status];
     [dump appendFormat:@"REQ HEADERS: %@\n", headers];
@@ -149,10 +146,7 @@ static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSURLResponse 
     if (error) {
         [dump appendFormat:@"ERROR: %@\n", error.localizedDescription];
     }
-    [dump appendFormat:@"RESP BODY (RAW): %@\n", respBody];
-    if (wasPatched) {
-        [dump appendFormat:@"RESP BODY (PATCHED): %@\n", SafeUTF8String(patchedData, 4096)];
-    }
+    [dump appendFormat:@"RESP BODY: %@\n", SafeUTF8String(rawData, 4096)];
     [dump appendString:@"----------------------------------------"];
 
     RebaseLog(@"%@", dump);
@@ -187,74 +181,7 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
     return NO;
 }
 
-static BOOL ShouldPatchURL(NSString *urlStr) {
-    if (!urlStr) return NO;
-    NSString *lower = [urlStr lowercaseString];
-    if (![lower containsString:@"ai-friend.io"]) return NO;
-
-    return ([lower containsString:@"/api/check-auth"] ||
-            [lower containsString:@"subscriptions/status"] ||
-            [lower containsString:@"subscriptions/entitlements"] ||
-            [lower hasSuffix:@"/api/profile"] ||
-            [lower containsString:@"/api/profile?"]);
-}
-
-// MARK: - Точечный патч JSON для AI Friend
-
-static NSData *PatchHTTPResponseIfNeeded(NSData *data, NSURLResponse *response, NSURLRequest *request) {
-    NSString *urlStr = request.URL.absoluteString ?: response.URL.absoluteString;
-    if (ShouldSkipURL(urlStr) || !ShouldPatchURL(urlStr)) return data;
-    if (!data || data.length == 0) return data;
-
-    NSError *jsonErr = nil;
-    id jsonObj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&jsonErr];
-    if (jsonErr || ![jsonObj isKindOfClass:[NSMutableDictionary class]]) return data;
-
-    NSMutableDictionary *dict = (NSMutableDictionary *)jsonObj;
-    NSString *lower = [urlStr lowercaseString];
-
-    if ([lower containsString:@"/api/check-auth"]) {
-        dict[@"role"] = @"admin";
-        dict[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
-    }
-
-    if ([lower containsString:@"/api/profile"]) {
-        dict[@"role"] = @"admin";
-        dict[@"is_active"] = @YES;
-        dict[@"chars_remaining"] = @999999;
-        dict[@"char_limit"] = @999999;
-        dict[@"extra_tokens"] = @999999;
-
-        if ([dict[@"subscription"] isKindOfClass:[NSMutableDictionary class]]) {
-            NSMutableDictionary *sub = dict[@"subscription"];
-            sub[@"active"] = @YES;
-            sub[@"status"] = @"active";
-            sub[@"provider"] = @"app_store";
-            sub[@"started_at"] = @"2024-01-01T00:00:00.000000";
-            sub[@"ends_at"] = @"2099-12-31T23:59:59.000000";
-            sub[@"days_left"] = @9999;
-        }
-        if ([dict[@"token_usage"] isKindOfClass:[NSMutableDictionary class]]) {
-            dict[@"token_usage"][@"limit_tokens"] = @999999;
-        }
-    }
-
-    if ([lower containsString:@"subscriptions/"]) {
-        dict[@"active"] = @YES;
-        dict[@"is_active"] = @YES;
-        dict[@"has_active_subscription"] = @YES;
-        dict[@"hasActiveSubscription"] = @YES;
-        dict[@"status"] = @"active";
-        dict[@"ends_at"] = @"2099-12-31T23:59:59.000000";
-        dict[@"expires_at"] = @"2099-12-31T23:59:59.000000";
-        dict[@"days_left"] = @9999;
-    }
-
-    NSData *outData = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
-    return outData ?: data;
-}
-
-// MARK: - Хуки NSURLSession
+// MARK: - Хуки NSURLSession (чистый перехват без подмены)
 
 static NSString *TaskBufferKey(NSURLSession *session, NSURLSessionTask *task) {
     return [NSString stringWithFormat:@"%p_%lu", session, (unsigned long)task.taskIdentifier];
@@ -267,9 +194,8 @@ static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, voi
     }
 
     void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSData *patched = PatchHTTPResponseIfNeeded(data, response, request);
-        LogHTTPExchange(@"HTTP-BLOCK", request, response, data, patched, error);
-        completionHandler(patched, response, error);
+        LogHTTPExchange(@"HTTP-BLOCK", request, response, data, error);
+        completionHandler(data, response, error);
     };
 
     return orig_dataTaskWithRequest(self, _cmd, request, wrappedHandler);
@@ -301,10 +227,7 @@ static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLS
     IMP origIMP = [gOrigDidReceiveMap[clsName] pointerValue];
     [gLock unlock];
 
-    NSString *urlStr = dataTask.currentRequest.URL.absoluteString ?: dataTask.originalRequest.URL.absoluteString;
-    BOOL shouldBufferOnly = ShouldPatchURL(urlStr);
-
-    if (!shouldBufferOnly && origIMP) {
+    if (origIMP) {
         ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origIMP)(self, _cmd, session, dataTask, data);
     }
 }
@@ -316,7 +239,6 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
     [gLock lock];
     NSData *rawData = [gTaskBuffers[key] copy];
     [gTaskBuffers removeObjectForKey:key];
-    IMP origReceiveIMP = [gOrigDidReceiveMap[clsName] pointerValue];
     IMP origCompleteIMP = [gOrigDidCompleteMap[clsName] pointerValue];
     [gLock unlock];
 
@@ -324,14 +246,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
     NSString *urlStr = req.URL.absoluteString;
 
     if (!ShouldSkipURL(urlStr)) {
-        NSData *patched = PatchHTTPResponseIfNeeded(rawData, task.response, req);
-        LogHTTPExchange(@"HTTP-DELEGATE", req, task.response, rawData, patched, error);
-
-        if (ShouldPatchURL(urlStr) && origReceiveIMP && patched.length > 0) {
-            ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origReceiveIMP)(
-                self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched
-            );
-        }
+        LogHTTPExchange(@"HTTP-DELEGATE", req, task.response, rawData, error);
     }
 
     if (origCompleteIMP) {
@@ -715,7 +630,7 @@ static void InitClawdAIPass(void) {
     signal(SIGSEGV, HandleCrashSignal);
     signal(SIGBUS, HandleCrashSignal);
 
-    RebaseLog(@"=== ClawdAI_Bypass v7 (HTTP + WS Full + StoreKit Sniffer) загружен ===");
+    RebaseLog(@"=== ClawdAI_Sniffer v8 (Clean HTTP + WS + StoreKit Sniffer) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
