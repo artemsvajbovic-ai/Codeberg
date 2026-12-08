@@ -3,7 +3,7 @@ ARCH = arm64
 MIN_IOS = 15.0
 SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
 CC := $(shell xcrun --sdk iphoneos -f clang)
-CFLAGS = -arch $(ARCH) -isysroot $(SDK) -miphoneos-version-min=$(MIN_IOS) -fobjc-arc -Wall -Wextra
+CFLAGS = -arch $(ARCH) -isysroot $(SDK) -miphoneos-version-min=$(MIN_IOS) -fobjc-arc -Wall -Wextra -Wno-unused-parameter
 LDFLAGS = -dynamiclib -framework Foundation -framework UIKit -framework StoreKit -lobjc -install_name @executable_path/$(TARGET_NAME)
 
 all: $(TARGET_NAME)
