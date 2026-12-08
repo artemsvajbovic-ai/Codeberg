@@ -9,7 +9,7 @@ LDFLAGS = -dynamiclib -framework Foundation -framework UIKit -framework StoreKit
 all: $(TARGET_NAME)
 
 $(TARGET_NAME): Tweak.m
-	$(CC) $(CFLAGS)$(LDFLAGS) Tweak.m -o $(TARGET_NAME) && ldid -S$(TARGET_NAME)
+	$(CC) $(CFLAGS) $(LDFLAGS) Tweak.m -o $(TARGET_NAME) && ldid -S $(TARGET_NAME)
 
 clean:
 	rm -f $(TARGET_NAME)
