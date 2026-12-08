@@ -1,17 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
-// Поставь YES, если захочешь проверить выдачу pending_grant на новом user_id
-static const BOOL kResetUserIDOnLaunch = NO;
-
-static NSString *gSavedRCUserID = nil;
-static NSString *gSavedBackendUserID = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidReceiveMap = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigDidCompleteMap = nil;
 static NSMutableDictionary<NSNumber *, NSMutableData *> *gTaskBuffers = nil;
 static NSMutableSet<NSString *> *gSwizzledDelegateClasses = nil;
 static NSLock *gLock = nil;
-static BOOL gCreditsAdded = NO;
 
 static id (*orig_dataTaskWithRequest)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
 static id (*orig_dataTaskWithRequestNoBlock)(id, SEL, NSURLRequest *);
@@ -21,6 +15,10 @@ static id (*orig_wsTaskWithURL)(id, SEL, NSURL *);
 static id (*orig_wsTaskWithRequest)(id, SEL, NSURLRequest *);
 static void (*orig_wsSendMessage)(id, SEL, NSURLSessionWebSocketMessage *, void (^)(NSError *));
 static void (*orig_wsReceiveMessage)(id, SEL, void (^)(NSURLSessionWebSocketMessage *, NSError *));
+
+// React Native WebSocket (используется в Expo / RN приложениях вместо NSURLSessionWebSocketTask)
+static void (*orig_rctWsConnect)(id, SEL, NSURL *, NSArray *, NSDictionary *, NSNumber *);
+static void (*orig_rctWsSend)(id, SEL, NSString *, NSNumber *);
 
 // MARK: - Логирование
 
@@ -34,7 +32,7 @@ static void RebaseLog(NSString *format, ...) {
     static NSString *logPath = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        logPath = DocumentsFilePath(@"rebase_clawd.log");
+        logPath = DocumentsFilePath(@"rebase_aifriend.log");
         [@"" writeToFile:logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     });
 
@@ -43,7 +41,7 @@ static void RebaseLog(NSString *format, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
 
-    NSLog(@"[ClawdAIPass] %@", msg);
+    NSLog(@"[AIFriendPass] %@", msg);
 
     [gLock lock];
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [NSDate date], msg];
@@ -102,65 +100,6 @@ static void LogHTTPExchange(NSString *tag, NSURLRequest *request, NSData *explic
     RebaseLog(@"%@", dump);
 }
 
-// MARK: - Управление ID и кэшем
-
-static BOOL IsValidBackendUUID(NSString *uid) {
-    if (![uid isKindOfClass:[NSString class]] || uid.length < 32) return NO;
-    if ([uid hasPrefix:@"$RCAnonymousID:"]) return NO;
-    return YES;
-}
-
-static void PersistBackendUserID(NSString *uid) {
-    if (!IsValidBackendUUID(uid)) return;
-
-    [gLock lock];
-    BOOL changed = ![gSavedBackendUserID isEqualToString:uid];
-    if (changed) {
-        gSavedBackendUserID = [uid copy];
-    }
-    [gLock unlock];
-
-    if (changed) {
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        [defaults setObject:uid forKey:@"clawd_backend_user_id"];
-        [defaults synchronize];
-        RebaseLog(@"Зафиксирован валидный Backend UUID: %@", uid);
-    }
-}
-
-static NSString *CurrentBackendUserID(void) {
-    [gLock lock];
-    NSString *uid = gSavedBackendUserID;
-    [gLock unlock];
-
-    if (!IsValidBackendUUID(uid)) {
-        uid = [[NSUserDefaults standardUserDefaults] stringForKey:@"clawd_backend_user_id"];
-        if (IsValidBackendUUID(uid)) {
-            [gLock lock];
-            gSavedBackendUserID = [uid copy];
-            [gLock unlock];
-        }
-    }
-    return IsValidBackendUUID(uid) ? uid : nil;
-}
-
-static void ClearRevenueCatCache(void) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSDictionary<NSString *, id> *dict = [defaults dictionaryRepresentation];
-    for (NSString *key in [dict allKeys]) {
-        NSString *lower = [key lowercaseString];
-        if ([lower containsString:@"revenuecat"] || [lower containsString:@"rc_"]) {
-            [defaults removeObjectForKey:key];
-        }
-    }
-    if (kResetUserIDOnLaunch) {
-        [defaults removeObjectForKey:@"clawd_user_id"];
-        [defaults removeObjectForKey:@"clawd_backend_user_id"];
-        RebaseLog(@"Сброшены clawd_user_id и clawd_backend_user_id из NSUserDefaults");
-    }
-    [defaults synchronize];
-}
-
 // MARK: - Фильтрация URL
 
 static BOOL ShouldSkipURL(NSString *urlStr) {
@@ -172,11 +111,13 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
         @"crashlytics",
         @"app-measurement.com",
         @"firebaselogging",
-        @"/admin/credits/",
+        @"sentry.io",
         @".png",
         @".jpg",
         @".jpeg",
-        @".webp"
+        @".webp",
+        @".mp3",
+        @".wav"
     ];
 
     for (NSString *pattern in skipList) {
@@ -187,248 +128,122 @@ static BOOL ShouldSkipURL(NSString *urlStr) {
     return NO;
 }
 
-static BOOL IsRevenueCatCustomerInfoURL(NSString *urlStr) {
+static BOOL ShouldPatchURL(NSString *urlStr) {
+    if (!urlStr) return NO;
     NSString *lower = [urlStr lowercaseString];
-    if (![lower containsString:@"revenuecat.com"]) return NO;
-    return ([lower containsString:@"/subscribers"] || [lower containsString:@"/receipts"]);
+    if (![lower containsString:@"ai-friend.io"]) return NO;
+
+    return ([lower containsString:@"check-auth"] ||
+            [lower containsString:@"subscriptions/status"] ||
+            [lower containsString:@"subscriptions/entitlements"] ||
+            [lower containsString:@"/api/profile"] ||
+            [lower containsString:@"/voice"] ||
+            [lower containsString:@"/api/streak"] ||
+            [lower containsString:@"/api/awareness/state"]);
 }
 
-static NSString *ExtractUserIDFromRCURL(NSString *urlStr) {
-    NSRange range = [urlStr rangeOfString:@"/subscribers/"];
-    if (range.location == NSNotFound) return nil;
+// MARK: - Рекурсивный патч JSON для AI Friend
 
-    NSString *sub = [urlStr substringFromIndex:range.location + range.length];
-    NSRange slashRange = [sub rangeOfString:@"/"];
-    if (slashRange.location != NSNotFound) {
-        sub = [sub substringToIndex:slashRange.location];
-    }
-    NSRange queryRange = [sub rangeOfString:@"?"];
-    if (queryRange.location != NSNotFound) {
-        sub = [sub substringToIndex:queryRange.location];
-    }
-
-    NSString *decoded = [sub stringByRemovingPercentEncoding];
-    if (decoded.length > 0 && ![decoded isEqualToString:@"$RCAnonymousID:rebase_unlocked"]) {
-        return decoded;
-    }
-    return nil;
-}
-
-// MARK: - Серверный запрос начисления кредитов
-
-static void TriggerServerCreditsAddIfReady(void) {
-    NSString *uid = CurrentBackendUserID();
-    if (uid.length == 0) {
-        return;
-    }
-
-    [gLock lock];
-    if (gCreditsAdded) {
-        [gLock unlock];
-        return;
-    }
-    gCreditsAdded = YES;
-    [gLock unlock];
-
-    NSURL *url = [NSURL URLWithString:@"https://deepclawdeai.rad-wi.com/admin/credits/add"];
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    [req setHTTPMethod:@"POST"];
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [req setValue:uid forHTTPHeaderField:@"X-User-Id"];
-
-    NSDictionary *payload = @{
-        @"user_id": uid,
-        @"amount": @100
-    };
-    NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-    [req setHTTPBody:body];
-
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        (void)error;
-        NSInteger code = 0;
-        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-            code = [(NSHTTPURLResponse *)response statusCode];
-        }
-        NSString *respStr = SafeUTF8String(data, 4096);
-        RebaseLog(@"CREDITS ADDED (uid=%@) -> HTTP %ld: %@", uid, (long)code, respStr);
-        if (code != 200) {
-            [gLock lock];
-            gCreditsAdded = NO;
-            [gLock unlock];
-        }
-    }];
-    [task resume];
-}
-
-// MARK: - Нормализация исходящего запроса
-
-static NSURLRequest *NormalizeOutgoingRequest(NSURLRequest *request) {
-    if (!request) return nil;
-
-    NSString *headerUID = [request valueForHTTPHeaderField:@"X-User-Id"];
-    if (IsValidBackendUUID(headerUID)) {
-        PersistBackendUserID(headerUID);
-    }
-
-    NSString *urlStr = request.URL.absoluteString;
-    if (![urlStr containsString:@"deepclawdeai.rad-wi.com"]) {
-        return request;
-    }
-
-    NSString *knownBackendUID = CurrentBackendUserID();
-    if (knownBackendUID.length > 0 && [headerUID hasPrefix:@"$RCAnonymousID:"]) {
-        NSMutableURLRequest *mutableReq = [request mutableCopy];
-        [mutableReq setValue:knownBackendUID forHTTPHeaderField:@"X-User-Id"];
-        RebaseLog(@"Подменён X-User-Id для %@: %@ -> %@", request.URL.path, headerUID, knownBackendUID);
-        return [mutableReq copy];
-    }
-
-    return request;
-}
-
-// MARK: - Подмена JSON подписки
-
-static NSDictionary *BuildFakeSubscriberDict(NSString *userId) {
-    NSString *effectiveId = userId.length > 0 ? userId : @"$RCAnonymousID:rebase_unlocked";
-
-    NSDictionary *entitlement = @{
-        @"expires_date": @"2099-12-31T23:59:59Z",
-        @"grace_period_expires_date": [NSNull null],
-        @"product_identifier": @"com.deepclawdai.clawdai.yearly",
-        @"purchase_date": @"2024-01-01T00:00:00Z"
-    };
-
-    NSDictionary *subscription = @{
-        @"billing_issues_detected_at": [NSNull null],
-        @"expires_date": @"2099-12-31T23:59:59Z",
-        @"grace_period_expires_date": [NSNull null],
-        @"is_sandbox": @NO,
-        @"original_purchase_date": @"2024-01-01T00:00:00Z",
-        @"period_type": @"normal",
-        @"product_identifier": @"com.deepclawdai.clawdai.yearly",
-        @"purchase_date": @"2024-01-01T00:00:00Z",
-        @"store": @"app_store",
-        @"store_transaction_id": @"2000000849123456",
-        @"original_transaction_id": @"2000000849123456",
-        @"unsubscribe_detected_at": [NSNull null]
-    };
-
-    return @{
-        @"request_date": @"2026-12-06T00:00:00Z",
-        @"request_date_ms": @1796515200000,
-        @"subscriber": @{
-            @"entitlements": @{
-                @"YearProAccess": entitlement
-            },
-            @"first_seen": @"2024-01-01T00:00:00Z",
-            @"original_app_user_id": effectiveId,
-            @"subscriptions": @{
-                @"com.deepclawdai.clawdai.yearly": subscription
+static void PatchDictionaryRecursively(NSMutableDictionary *dict, NSString *urlLower) {
+    NSArray<NSString *> *keys = [dict allKeys];
+    for (NSString *key in keys) {
+        id val = dict[key];
+        if ([val isKindOfClass:[NSMutableDictionary class]]) {
+            PatchDictionaryRecursively((NSMutableDictionary *)val, urlLower);
+        } else if ([val isKindOfClass:[NSMutableArray class]]) {
+            for (id item in (NSMutableArray *)val) {
+                if ([item isKindOfClass:[NSMutableDictionary class]]) {
+                    PatchDictionaryRecursively((NSMutableDictionary *)item, urlLower);
+                }
             }
         }
-    };
-}
+    }
 
-static NSData *PatchSubscriptionJSON(NSData *rawData, NSString *urlStr) {
-    if (!rawData || rawData.length == 0) return rawData;
+    if ([urlLower containsString:@"check-auth"]) {
+        if (dict[@"role"] != nil) dict[@"role"] = @"admin";
+        dict[@"tester_expires_on"] = @"2099-12-31T23:59:59.000000";
+    }
 
-    id jsonObj = [NSJSONSerialization JSONObjectWithData:rawData options:NSJSONReadingMutableContainers error:nil];
-    if (![jsonObj isKindOfClass:[NSMutableDictionary class]]) return rawData;
-
-    NSMutableDictionary *dict = (NSMutableDictionary *)jsonObj;
-
-    NSString *rcExtracted = ExtractUserIDFromRCURL(urlStr);
-    if (rcExtracted.length > 0) {
-        gSavedRCUserID = rcExtracted;
-        [[NSUserDefaults standardUserDefaults] setObject:rcExtracted forKey:@"clawd_user_id"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-        if (IsValidBackendUUID(rcExtracted)) {
-            PersistBackendUserID(rcExtracted);
+    NSArray<NSString *> *boolKeys = @[
+        @"active",
+        @"is_active",
+        @"has_active_subscription",
+        @"hasActiveSubscription",
+        @"is_pro",
+        @"subscription_active",
+        @"voice_enabled",
+        @"can_use_voice"
+    ];
+    for (NSString *bKey in boolKeys) {
+        if (dict[bKey] != nil) {
+            dict[bKey] = @YES;
         }
     }
 
-    NSString *jsonUID = dict[@"user_id"];
-    if (!IsValidBackendUUID(jsonUID) && [dict[@"id"] isKindOfClass:[NSString class]]) {
-        jsonUID = dict[@"id"];
+    if (dict[@"status"] != nil && [dict[@"status"] isKindOfClass:[NSString class]]) {
+        dict[@"status"] = @"active";
     }
-    if (IsValidBackendUUID(jsonUID)) {
-        PersistBackendUserID(jsonUID);
-    }
-
-    if (IsRevenueCatCustomerInfoURL(urlStr)) {
-        NSDictionary *fake = BuildFakeSubscriberDict(gSavedRCUserID);
-        TriggerServerCreditsAddIfReady();
-        return [NSJSONSerialization dataWithJSONObject:fake options:0 error:nil];
-    }
-
-    NSString *lower = [urlStr lowercaseString];
-    if ([lower containsString:@"/auth/"] || [lower containsString:@"/set-plan"] || [lower containsString:@"identify"]) {
-        dict[@"is_pro"] = @YES;
-        dict[@"plan"] = @"YearProAccess";
-        dict[@"is_unlimited_messages"] = @YES;
-        dict[@"image_credits_granted"] = @YES;
-        dict[@"expires_date"] = @"2099-12-31T23:59:59Z";
-        if (!IsValidBackendUUID(dict[@"id"])) {
-            dict[@"id"] = @"e15c9244-e374-4a66-a50e-e1ec9bdebf57";
-        }
-        dict[@"name"] = @"YearProAccess";
-        dict[@"price"] = @"0.00";
-
-        TriggerServerCreditsAddIfReady();
-        return [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
-    }
-
-    return rawData;
+    if (dict[@"ends_at"] != nil) dict[@"ends_at"] = @"2099-12-31T23:59:59.000000";
+    if (dict[@"expires_at"] != nil) dict[@"expires_at"] = @"2099-12-31T23:59:59.000000";
+    if (dict[@"days_left"] != nil) dict[@"days_left"] = @9999;
+    if (dict[@"chars_remaining"] != nil) dict[@"chars_remaining"] = @999999;
+    if (dict[@"char_limit"] != nil) dict[@"char_limit"] = @999999;
+    if (dict[@"extra_tokens"] != nil) dict[@"extra_tokens"] = @999999;
 }
 
 static NSData *PatchHTTPResponseIfNeeded(NSData *data, NSURLResponse *response, NSURLRequest *request) {
     NSString *urlStr = request.URL.absoluteString ?: response.URL.absoluteString;
-    if (ShouldSkipURL(urlStr)) return data;
-    return PatchSubscriptionJSON(data, urlStr);
+    if (ShouldSkipURL(urlStr) || !ShouldPatchURL(urlStr)) return data;
+    if (!data || data.length == 0) return data;
+
+    NSError *jsonErr = nil;
+    id jsonObj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:&jsonErr];
+    if (jsonErr || !jsonObj) return data;
+
+    NSString *lower = [urlStr lowercaseString];
+    if ([jsonObj isKindOfClass:[NSMutableDictionary class]]) {
+        PatchDictionaryRecursively((NSMutableDictionary *)jsonObj, lower);
+    } else if ([jsonObj isKindOfClass:[NSMutableArray class]]) {
+        for (id item in (NSMutableArray *)jsonObj) {
+            if ([item isKindOfClass:[NSMutableDictionary class]]) {
+                PatchDictionaryRecursively((NSMutableDictionary *)item, lower);
+            }
+        }
+    } else {
+        return data;
+    }
+
+    NSData *outData = [NSJSONSerialization dataWithJSONObject:jsonObj options:0 error:nil];
+    return outData ?: data;
 }
 
 // MARK: - Хуки NSURLSession (HTTP Block + Delegate)
 
 static id hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
-    NSURLRequest *normReq = NormalizeOutgoingRequest(request);
-    NSString *urlStr = normReq.URL.absoluteString;
+    NSString *urlStr = request.URL.absoluteString;
     if (ShouldSkipURL(urlStr) || !completionHandler) {
-        return orig_dataTaskWithRequest(self, _cmd, normReq, completionHandler);
+        return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
     }
 
     void (^wrappedHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSData *patched = PatchHTTPResponseIfNeeded(data, response, normReq);
-        LogHTTPExchange(@"HTTP-BLOCK", normReq, nil, response, data, patched, error);
-
-        NSURLResponse *finalResp = response;
-        if ([response isKindOfClass:[NSHTTPURLResponse class]] && IsRevenueCatCustomerInfoURL(urlStr)) {
-            NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
-            if (httpResp.statusCode != 200) {
-                finalResp = [[NSHTTPURLResponse alloc] initWithURL:httpResp.URL
-                                                        statusCode:200
-                                                       HTTPVersion:@"HTTP/1.1"
-                                                      headerFields:httpResp.allHeaderFields];
-            }
-        }
-        completionHandler(patched, finalResp, error);
+        NSData *patched = PatchHTTPResponseIfNeeded(data, response, request);
+        LogHTTPExchange(@"HTTP-BLOCK", request, nil, response, data, patched, error);
+        completionHandler(patched, response, error);
     };
 
-    return orig_dataTaskWithRequest(self, _cmd, normReq, wrappedHandler);
+    return orig_dataTaskWithRequest(self, _cmd, request, wrappedHandler);
 }
 
 static id hook_dataTaskWithRequestNoBlock(id self, SEL _cmd, NSURLRequest *request) {
-    NSURLRequest *normReq = NormalizeOutgoingRequest(request);
-    return orig_dataTaskWithRequestNoBlock(self, _cmd, normReq);
+    return orig_dataTaskWithRequestNoBlock(self, _cmd, request);
 }
 
 static id hook_uploadTaskWithRequestFromData(id self, SEL _cmd, NSURLRequest *request, NSData *bodyData) {
-    NSURLRequest *normReq = NormalizeOutgoingRequest(request);
-    NSString *urlStr = normReq.URL.absoluteString;
+    NSString *urlStr = request.URL.absoluteString;
     if (!ShouldSkipURL(urlStr) && bodyData.length > 0) {
-        RebaseLog(@"[UPLOAD-REQ-BODY] %@ %@ -> %@", normReq.HTTPMethod ?: @"POST", urlStr, SafeUTF8String(bodyData, 4096));
+        RebaseLog(@"[UPLOAD-REQ-BODY] %@ %@ -> %@", request.HTTPMethod ?: @"POST", urlStr, SafeUTF8String(bodyData, 4096));
     }
-    return orig_uploadTaskWithRequestFromData(self, _cmd, normReq, bodyData);
+    return orig_uploadTaskWithRequestFromData(self, _cmd, request, bodyData);
 }
 
 static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *dataTask, NSData *data) {
@@ -446,11 +261,7 @@ static void hook_didReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLS
     [gLock unlock];
 
     NSString *urlStr = dataTask.currentRequest.URL.absoluteString ?: dataTask.originalRequest.URL.absoluteString;
-    NSString *lower = [urlStr lowercaseString];
-    BOOL shouldBufferOnly = (IsRevenueCatCustomerInfoURL(urlStr) ||
-                             [lower containsString:@"/auth/"] ||
-                             [lower containsString:@"/set-plan"] ||
-                             [lower containsString:@"identify"]);
+    BOOL shouldBufferOnly = ShouldPatchURL(urlStr);
 
     if (!shouldBufferOnly && origIMP) {
         ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origIMP)(self, _cmd, session, dataTask, data);
@@ -475,13 +286,7 @@ static void hook_didComplete(id self, SEL _cmd, NSURLSession *session, NSURLSess
         NSData *patched = PatchHTTPResponseIfNeeded(rawData, task.response, req);
         LogHTTPExchange(@"HTTP-DELEGATE", req, nil, task.response, rawData, patched, error);
 
-        NSString *lower = [urlStr lowercaseString];
-        BOOL wasBufferedOnly = (IsRevenueCatCustomerInfoURL(urlStr) ||
-                                [lower containsString:@"/auth/"] ||
-                                [lower containsString:@"/set-plan"] ||
-                                [lower containsString:@"identify"]);
-
-        if (wasBufferedOnly && origReceiveIMP && patched.length > 0) {
+        if (ShouldPatchURL(urlStr) && origReceiveIMP && patched.length > 0) {
             ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))origReceiveIMP)(
                 self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, patched
             );
@@ -528,7 +333,7 @@ static id hook_sessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *c
     return orig_sessionWithConfig(self, _cmd, config, delegate, queue);
 }
 
-// MARK: - Хуки WebSocket (NSURLSessionWebSocketTask)
+// MARK: - Хуки WebSocket (NSURLSessionWebSocketTask + RCTWebSocketModule)
 
 static NSString *FormatWSMessage(NSURLSessionWebSocketMessage *message) {
     if (!message) return @"<nil>";
@@ -569,6 +374,16 @@ static void hook_wsReceiveMessage(id self, SEL _cmd, void (^completionHandler)(N
     orig_wsReceiveMessage(self, _cmd, wrapped);
 }
 
+static void hook_rctWsConnect(id self, SEL _cmd, NSURL *url, NSArray *protocols, NSDictionary *options, NSNumber *socketID) {
+    RebaseLog(@"[RCT-WS-CONNECT id=%@] URL=%@ | protocols=%@ | options=%@", socketID, url.absoluteString, protocols, options);
+    orig_rctWsConnect(self, _cmd, url, protocols, options, socketID);
+}
+
+static void hook_rctWsSend(id self, SEL _cmd, NSString *message, NSNumber *socketID) {
+    RebaseLog(@"[RCT-WS-SEND id=%@] %@", socketID, message ?: @"<empty>");
+    orig_rctWsSend(self, _cmd, message, socketID);
+}
+
 // MARK: - Точка входа
 
 __attribute__((constructor))
@@ -579,8 +394,7 @@ static void InitClawdAIPass(void) {
     gTaskBuffers = [NSMutableDictionary dictionary];
     gSwizzledDelegateClasses = [NSMutableSet set];
 
-    RebaseLog(@"=== ClawdAI_Bypass v12 (UUID Sync + HTTP/WS Diagnostic) загружен ===");
-    ClearRevenueCatCache();
+    RebaseLog(@"=== ClawdAI_Bypass (AI-Friend HTTP/WS Hook) загружен ===");
 
     Class sessionCls = objc_getClass("NSURLSession");
 
@@ -634,3 +448,19 @@ static void InitClawdAIPass(void) {
             method_setImplementation(mRecv, (IMP)hook_wsReceiveMessage);
         }
     }
+
+    Class rctWsCls = objc_getClass("RCTWebSocketModule");
+    if (rctWsCls) {
+        Method mRctConnect = class_getInstanceMethod(rctWsCls, @selector(connect:protocols:options:socketID:));
+        if (mRctConnect) {
+            orig_rctWsConnect = (void *)method_getImplementation(mRctConnect);
+            method_setImplementation(mRctConnect, (IMP)hook_rctWsConnect);
+        }
+
+        Method mRctSend = class_getInstanceMethod(rctWsCls, @selector(send:forSocketID:));
+        if (mRctSend) {
+            orig_rctWsSend = (void *)method_getImplementation(mRctSend);
+            method_setImplementation(mRctSend, (IMP)hook_rctWsSend);
+        }
+    }
+}
